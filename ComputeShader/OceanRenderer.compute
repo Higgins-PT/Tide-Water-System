@@ -1,0 +1,788 @@
+
+#pragma kernel PositionCompute
+#pragma kernel ShadingCompute
+#include "ScreenSpaceUtilities.hlsl"
+#include "BRDF.hlsl"
+#include "SSR.hlsl"
+// Screen dimensions
+int _ScreenWidth;
+int _ScreenHeight;
+
+RWStructuredBuffer<float4> _PosOffestTex_All;
+RWTexture2D<float4> _TargetRT;
+RWTexture2D<float4> _WorldPosRT;
+RWTexture3D<float4> _NorOffestTex_All;
+RWTexture2D<float4> _VolumeOriginRT;
+
+Texture2D<float4> _ActiveRT;
+Texture2D<float4> _DepthRT;
+TextureCube<float4> _SkyBoxTex;
+Texture2D<float4> _OceanDepthLUT;
+Texture2D<float> _ShadowRT;
+
+SamplerState sampler_PosOffestTex_All;
+SamplerState sampler_SkyBoxTex;
+SamplerState sampler_OceanDepthLUT;
+float4 _OceanRTScale[12];
+float4 _OceanHeightLimit[12];
+float4 _BufferOffests[12];
+float3 _LightDirection;
+int _Level;
+int _TexSize;
+int _CascadeCount;
+int _ExLongWave;
+float _UnderWaterLightIntensity;
+float _FoamBias;
+float _FoamExponent;
+float _FoamScale;
+float _FastRMScale;
+float3 _LightColor;
+float _LightIntenstiy;
+float _OceanMaxRefrectDepth;
+int _FogEnable;
+float _FogDensity;
+float _FogDensityFalloff;
+float _FogHeightScale;
+float3 _FogColor;
+
+float3 _OceanColor;
+float3 _AbsorptionColor;
+inline float4 GetOceanDepthColor(float depth)
+{
+    float u = depth / _OceanMaxRefrectDepth;
+    return _OceanDepthLUT.SampleLevel(sampler_OceanDepthLUT, float2(u, 0), 0);
+
+}
+
+inline float3 SampleSkybox(float3 direction)
+{
+    return _SkyBoxTex.SampleLevel(sampler_SkyBoxTex, direction, 0).xyz;
+}
+int GetLinearIndex(int2 originIndex, int level)
+{
+    return originIndex.x + originIndex.y * _TexSize + level * _TexSize * _TexSize;
+}
+int GetLinearMipIndex(int2 originIndex, int level, int mipLevel)
+{
+    uint scale = (uint)exp2(mipLevel);
+    uint texSize = _TexSize / scale;
+    return originIndex.x + originIndex.y * texSize + level * texSize * texSize + _BufferOffests[mipLevel].x;
+}
+int2 GetOceanTextureIndex(int2 originIndex, int level)
+{
+    int2 getid = originIndex + int2(0, level * _TexSize);
+    return getid;
+}
+
+float PlaneSDF(float3 p)
+{
+    return p.y;
+}
+
+
+float2 WorldXZToUV(float2 xz, int level)
+{
+    float2 uv = (xz * _OceanRTScale[level].x) / (float) _TexSize;
+    
+    uv = frac(uv); 
+    return uv;
+}
+
+float4 SampleDispAtUVSimple(float2 uv, int level)
+{
+    // Nearest fetch from ComputeBuffer (no filtering), wrap in XY
+    float2 pos = frac(uv) * (float) _TexSize;
+    int2 i0 = (int2) floor(pos);
+    i0.x = (i0.x % _TexSize + _TexSize) % _TexSize;
+    i0.y = (i0.y % _TexSize + _TexSize) % _TexSize;
+    int idx = GetLinearIndex(i0, level);
+    return _PosOffestTex_All[idx];
+}
+float4 SampleDispAtUV(float2 uv, int level)
+{
+    // Manual bilinear sampling on XY only (4 taps), no interpolation across Z/level
+    float2 pos = frac(uv) * (float) _TexSize;
+    float2 f = frac(pos);
+    int2 i00 = (int2) floor(pos);
+    int2 i10 = i00 + int2(1, 0);
+    int2 i01 = i00 + int2(0, 1);
+    int2 i11 = i00 + int2(1, 1);
+
+    i00.x = (i00.x % _TexSize + _TexSize) % _TexSize; i00.y = (i00.y % _TexSize + _TexSize) % _TexSize;
+    i10.x = (i10.x % _TexSize + _TexSize) % _TexSize; i10.y = (i10.y % _TexSize + _TexSize) % _TexSize;
+    i01.x = (i01.x % _TexSize + _TexSize) % _TexSize; i01.y = (i01.y % _TexSize + _TexSize) % _TexSize;
+    i11.x = (i11.x % _TexSize + _TexSize) % _TexSize; i11.y = (i11.y % _TexSize + _TexSize) % _TexSize;
+
+    float4 c00 = _PosOffestTex_All[GetLinearIndex(i00, level)];
+    float4 c10 = _PosOffestTex_All[GetLinearIndex(i10, level)];
+    float4 c01 = _PosOffestTex_All[GetLinearIndex(i01, level)];
+    float4 c11 = _PosOffestTex_All[GetLinearIndex(i11, level)];
+
+    float4 cx0 = lerp(c00, c10, f.x);
+    float4 cx1 = lerp(c01, c11, f.x);
+    return lerp(cx0, cx1, f.y);
+}
+
+float4 SampleDispAtUVSimpleMip(float2 uv, int level, int mipLevel)
+{
+    // Nearest fetch at specific mip level
+    uint scale = (uint)exp2(mipLevel);
+    uint texSize = max(1, _TexSize / scale);
+    float2 pos = frac(uv) * (float) texSize;
+    uint2 i0 = (uint2) floor(pos);
+    i0.x = (i0.x % texSize + texSize) % texSize;
+    i0.y = (i0.y % texSize + texSize) % texSize;
+    int idx = GetLinearMipIndex(i0, level, mipLevel);
+    return _PosOffestTex_All[idx];
+}
+
+float4 SampleDispAtUVMip(float2 uv, int level, int mipLevel)
+{
+    // Manual bilinear sampling at specific mip level (4 taps)
+    uint scale = (uint)exp2(mipLevel);
+    uint texSize = max(1, _TexSize / scale);
+    float2 pos = frac(uv) * (float) texSize;
+    float2 f = frac(pos);
+    int2 i00 = (int2) floor(pos);
+    int2 i10 = i00 + int2(1, 0);
+    int2 i01 = i00 + int2(0, 1);
+    int2 i11 = i00 + int2(1, 1);
+
+    i00.x = (i00.x % texSize + texSize) % texSize; i00.y = (i00.y % texSize + texSize) % texSize;
+    i10.x = (i10.x % texSize + texSize) % texSize; i10.y = (i10.y % texSize + texSize) % texSize;
+    i01.x = (i01.x % texSize + texSize) % texSize; i01.y = (i01.y % texSize + texSize) % texSize;
+    i11.x = (i11.x % texSize + texSize) % texSize; i11.y = (i11.y % texSize + texSize) % texSize;
+
+    float4 c00 = _PosOffestTex_All[GetLinearMipIndex(i00, level, mipLevel)];
+    float4 c10 = _PosOffestTex_All[GetLinearMipIndex(i10, level, mipLevel)];
+    float4 c01 = _PosOffestTex_All[GetLinearMipIndex(i01, level, mipLevel)];
+    float4 c11 = _PosOffestTex_All[GetLinearMipIndex(i11, level, mipLevel)];
+
+    float4 cx0 = lerp(c00, c10, f.x);
+    float4 cx1 = lerp(c01, c11, f.x);
+    return lerp(cx0, cx1, f.y);
+}
+float4 SampleNormalAtUVMip(float2 uv, int level)
+{
+    // Manual bilinear sampling at specific mip level (4 taps)
+    int texSize = max(1, _TexSize);
+    float2 pos = frac(uv) * (float) texSize;
+    float2 f = frac(pos);
+    uint2 i00 = (uint2) floor(pos);
+    uint2 i10 = i00 + uint2(1, 0);
+    uint2 i01 = i00 + uint2(0, 1);
+    uint2 i11 = i00 + uint2(1, 1);
+
+    i00.x = (i00.x % texSize + texSize) % texSize;
+    i00.y = (i00.y % texSize + texSize) % texSize;
+    i10.x = (i10.x % texSize + texSize) % texSize;
+    i10.y = (i10.y % texSize + texSize) % texSize;
+    i01.x = (i01.x % texSize + texSize) % texSize;
+    i01.y = (i01.y % texSize + texSize) % texSize;
+    i11.x = (i11.x % texSize + texSize) % texSize;
+    i11.y = (i11.y % texSize + texSize) % texSize;
+
+    float4 c00 = _NorOffestTex_All[int3(i00, level)];
+    float4 c10 = _NorOffestTex_All[int3(i10, level)];
+    float4 c01 = _NorOffestTex_All[int3(i01, level)];
+    float4 c11 = _NorOffestTex_All[int3(i11, level)];
+
+    float4 cx0 = lerp(c00, c10, f.x);
+    float4 cx1 = lerp(c01, c11, f.x);
+    return lerp(cx0, cx1, f.y);
+}
+float3 SampleOceanDispSimple(float3 worldPos, int level, int mipLevel, inout float lipschitz)
+{
+    float2 uv0 = WorldXZToUV(worldPos.xz, level);
+    float3 d0 = SampleDispAtUVSimpleMip(uv0, level, mipLevel).xyz;
+
+    float2 uv1 = WorldXZToUV(worldPos.xz - d0.xz, level);
+    float4 result = SampleDispAtUVSimpleMip(uv1, level, mipLevel);
+    lipschitz = result.w;
+    float3 d1 = result.xyz;
+    return d1;
+}
+float4 SampleNormal(float3 worldPos, int level)
+{
+    float2 uv0 = WorldXZToUV(worldPos.xz, level);
+    float4 d0 = SampleNormalAtUVMip(uv0, level);
+    return d0;
+
+}
+
+float3 SampleOceanDisp(float3 worldPos, int level, int mipLevel, inout float lipschitz)
+{
+    float2 uv0 = WorldXZToUV(worldPos.xz, level);
+    float3 d0 = SampleDispAtUVMip(uv0, level, mipLevel).xyz;
+
+    float2 uv1 = WorldXZToUV(worldPos.xz - d0.xz, level);
+    float4 result = SampleDispAtUVMip(uv1, level, mipLevel);
+    lipschitz = result.w;
+    float3 d1 = result.xyz;
+    return d1;
+}
+float4 OceanNormal(float3 p)
+{
+    float3 p2 = p;
+    float3 resultN = 0;
+    float resultJ = 0;
+    float tempL = 0;
+    for (int i = 0; i < _CascadeCount; i++)
+    {
+        float3 disp = SampleOceanDisp(p2, i, 0, tempL);
+        float4 normal = SampleNormal(p2, i);
+        p2 -= disp;
+        
+        resultN += normal.xyz;
+        resultJ += normal.w;
+
+    }
+    resultN = normalize(resultN.xyz);
+    return float4(resultN, resultJ);
+}
+
+float OceanSDFFast(float3 p)
+{
+    float3 p2 = p;
+    float result = 0;
+    float resultL = 0;
+    float tempL = 0;
+    float sdf = 0;
+    
+    for (int i = 0; i < _CascadeCount; i++)
+    {
+        float3 disp = SampleOceanDisp(p2, i, 0, tempL);
+        p2 -= disp;
+        resultL = max(tempL, resultL);
+        sdf = PlaneSDF(p2);
+    }
+    return sdf / exp(resultL);
+}
+float OceanSDFSimple(float3 p, inout float l, float waterState)
+{
+    float3 p2 = p;
+    float result = 0;
+    float resultL = 0;
+    float tempL = 0;
+    float sdf = 0;
+    
+    for (int i = 0; i < _CascadeCount; i++)
+    {
+        float3 disp = SampleOceanDispSimple(p2, i, 0, tempL);
+        p2 -= disp;
+        resultL = max(tempL, resultL);
+        sdf = PlaneSDF(p2);
+        if (sdf * waterState > _OceanHeightLimit[i].x * 4)
+        {
+            break;
+        }
+    }
+    l = resultL;
+    return sdf;
+}
+float OceanSDF(float3 p, inout float l, float waterState)
+{
+    float3 p2 = p;
+    float result = 0;
+    float resultL = 0;
+    float tempL = 0;
+    float sdf = 0;
+    int nextMip = 0;
+    for (int i = 0; i < _CascadeCount; i++)
+    {
+        float3 disp = SampleOceanDisp(p2, i, 0, tempL);
+        p2 -= disp;
+        resultL = max(tempL, resultL);
+        sdf = PlaneSDF(p2);
+        if (sdf * waterState > _OceanHeightLimit[i].x * 4)
+        {
+            break;
+        }
+
+    }
+    l = resultL;
+    return sdf;
+}
+float OceanSDFAC(float3 p, inout float l)
+{
+    float3 p2 = p;
+    float result = 0;
+    float resultL = 0;
+    float tempL = 0;
+    float sdf = 0;
+    int nextMip = 0;
+    for (int i = 0; i < _CascadeCount; i++)
+    {
+        float3 disp = SampleOceanDisp(p2, i, 0, tempL);
+        p2 -= disp;
+        resultL = max(tempL, resultL);
+        sdf = PlaneSDF(p2);
+
+    }
+    l = resultL;
+    return sdf;
+}
+int GetMipLevel(float neiDistance, float texLength, int texSize)
+{
+    int maxMipLevel = log2(texSize);
+    int currentLevel = floor(log2(floor(neiDistance / texLength * (float) texSize)));
+    if (currentLevel > maxMipLevel)
+    {
+        currentLevel = -1;
+    }
+    return currentLevel;
+
+}
+
+float OceanSDFLevelSimple(float3 p, inout float l, float neiDistance) //neiDistance = neiScale * distance
+{
+    float3 p2 = p;
+    float result = 0;
+    float resultL = 0;
+    float tempL = 0;
+    float sdf = 0;
+    int nextMip = 0;
+    int maxMipLevel = log2(_TexSize);
+    for (int i = 0; i < _CascadeCount; i++)
+    {
+        int mip = GetMipLevel(neiDistance, _OceanRTScale[i].x, _TexSize) + 1;
+        float3 disp = SampleOceanDispSimple(p2, i, mip, tempL);
+        p2 -= disp;
+        resultL += log(tempL);
+        sdf = PlaneSDF(p2);
+        if (mip >= maxMipLevel || sdf > _OceanHeightLimit[i].x * 4)
+        {
+            break;
+        }
+    }
+    l = exp(resultL);
+    return sdf;
+}
+
+
+//-----------------------------------SubsurfaceScattering------------------------------------------
+float3 BeerLambert(float3 absorptionCoefficient, float distance)
+{
+    return exp(-absorptionCoefficient * distance);
+}
+float HGPhaseFromCos(float cosTheta, float g)
+{
+    g = clamp(g, -0.9999, 0.9999);
+    cosTheta = clamp(cosTheta, -1.0, 1.0);
+
+    if (abs(g) < 1e-5)
+        return 1.0 / (4.0 * PI);
+
+    float gg = g * g;
+    float denom = 1.0 + gg - 2.0 * g * cosTheta; 
+    denom = max(denom, 1e-12);
+    float d32 = denom * sqrt(denom);
+    float num = (1.0 - gg);
+
+    return (num / d32) * (1.0 / (4.0 * PI));
+}
+float HGPhase(float3 wi, float3 wo, float g)
+{
+    float cosTheta = dot(normalize(wi), normalize(wo));
+    return HGPhaseFromCos(cosTheta, g);
+}
+
+float3 SubsurfaceScattering(float3 startPos, float3 startNormal, float3 startDir, float3 lightDir, float3 sumLight, float3 absorptionColor, float refrectionIntensity)
+{
+
+    const float3 ambientLight = float3(1, 1, 1);
+    const float sssIntensity = 5;
+    const float sssBase = 0;
+    float3 samplePos = startPos;
+    float3 volumeLight = float3(0, 0, 0);
+    float hg = HGPhase(-startDir, lightDir, 0.4);
+    volumeLight = sumLight * hg * absorptionColor;
+    return volumeLight * (1 - FresnelSchlick(float3(0.04, 0.04, 0.04), dot(-startDir, startNormal))) + (HGPhase(startNormal, -lightDir, 0.9) * sssIntensity + sssBase) * refrectionIntensity * sumLight * absorptionColor;
+    //return (HGPhase(startNormal, -lightDir, 0.9) * sssIntensity + sssBase) * refrectionIntensity * sumLight * absorptionColor;
+
+}
+//-----------------------------------------------------------------------------------------------
+
+float3 RayPlaneIntersection(Ray r, float3 planePoint, float3 planeNormal)
+{
+    planeNormal = normalize(planeNormal);
+    float denom = dot(planeNormal, r.direction);
+
+    float t = dot(planeNormal, planePoint - r.origin) / denom;
+    return r.origin + t * r.direction;
+}
+//-----------------------------------------------------------------------------------------------
+float FogExp(float dist, float density)
+{
+    return 1.0 - exp(-density * dist);
+}
+
+float FogExp2(float dist, float density)
+{
+    float x = density * dist;
+    return 1.0 - exp(-x * x);
+}
+
+float3 ApplyFogExp(float3 color, float3 fogColor, float dist, float density)
+{
+    float f = FogExp(dist, density);
+    return lerp(color, fogColor, saturate(f));
+}
+float HeightFogAmount(float3 camPos, float3 worldPos, float3 viewDir,
+                      float distanceToPos, float densityFalloff, float heightScale)
+{
+    float dy = max(abs(viewDir.y), 1e-4) * (viewDir.y >= 0 ? 1.0 : -1.0);
+    float expo = exp(-densityFalloff * camPos.y);
+    float term = 1.0 - exp(-densityFalloff * dy * distanceToPos);
+    return heightScale * expo * (term / dy);
+}
+
+float3 ApplyHeightFog(float3 color, float3 fogColor,
+                      float3 camPos, float3 worldPos, float3 viewDir,
+                      float dist, float densityFalloff, float heightScale)
+{
+    float f = HeightFogAmount(camPos, worldPos, viewDir, dist, densityFalloff, heightScale);
+    return lerp(color, fogColor, saturate(f));
+}
+static const float3 UP = float3(0, 1, 0);
+static const float EPS = 1e-6;
+
+float3 LogOnSphere(float3 v, float3 n)
+{
+    float lv = length(v);
+    if (lv < EPS)
+        return float3(0, 0, 0); 
+
+    float3 vn = v / lv; 
+    float c = clamp(dot(n, vn), -1.0, 1.0);
+    float3 perp = vn - n * c; 
+    float s = length(perp);
+    float ang = atan2(s, c);
+
+    if (s < EPS)
+    {
+        if (c < 0.0)
+            return ang * float3(1, 0, 0);
+        return float3(0, 0, 0);
+    }
+
+    float3 tHat = perp / s;
+    return ang * tHat; 
+}
+
+float3 ExpOnSphere(float3 t, float3 n)
+{
+    float theta = length(t);
+    if (theta < EPS)
+        return n;
+    float3 tHat = t / theta; 
+    return cos(theta) * n + sin(theta) * tHat;
+}
+
+float3 AddDirectionsAroundUp(float3 dirA, float3 dirB, float wA, float wB)
+{
+    float3 uA = LogOnSphere(dirA, UP);
+    float3 uB = LogOnSphere(dirB, UP);
+    float3 u = wA * uA + wB * uB; 
+    
+    return normalize(ExpOnSphere(u, UP));
+}
+
+
+float3 AddDirectionsAroundUp(float3 dirA, float3 dirB)
+{
+    return AddDirectionsAroundUp(dirA, dirB, 1.0, 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void PositionCompute(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint) _ScreenWidth || id.y >= (uint) _ScreenHeight)
+        return;
+
+    uint2 pixel = id.xy;
+    Ray ray = ScreenToRay(pixel, float2(_ScreenWidth, _ScreenHeight), _ProjectionMatrixInverse, _ViewMatrixInverse);
+    Ray ray2 = ScreenToRay(pixel + int2(float2(_ScreenWidth, _ScreenHeight) / 512), float2(_ScreenWidth, _ScreenHeight), _ProjectionMatrixInverse, _ViewMatrixInverse);
+    Ray rayNei = ScreenToRay(pixel + int2(1, 0), float2(_ScreenWidth, _ScreenHeight), _ProjectionMatrixInverse, _ViewMatrixInverse);
+    
+    float3 planePoint = _CameraPosition + _CameraDirection;
+    float3 planeNormal = _CameraDirection;
+    float3 p0 = RayPlaneIntersection(ray, planePoint, planeNormal);
+    float3 p1 = RayPlaneIntersection(rayNei, planePoint, planeNormal);
+    float neiScale = distance(p0, p1) / length(p0 - ray.origin) / 4;
+    
+    float3 rayOrigin = ray.origin + ray.direction * _NearClipPlane;
+    float3 rayDir = ray.direction;
+
+    float t = 0.0;
+    float tMax = _FarClipPlane;
+    float minDist = 0.001;
+    float maxSteps = 300;
+    float3 sphereCenter = float3(0, 0, 0);
+    float sphereRadius = 5.0;
+    bool hit = false;
+    bool underWater = false;
+    float l = 0;
+    if (OceanSDF(rayOrigin, l, 1) <= 0)
+    {
+        underWater = true;
+        t = OceanSDF(rayOrigin, l, 1) * -1;
+
+    }
+    float fastPlaneHeight = _OceanHeightLimit[0].x;
+    float deltaPixelWorldLength = 0;
+    int waterState = underWater ? -1 : 1;
+    if (rayOrigin.y * waterState > fastPlaneHeight && rayDir.y * waterState < 0)
+    {
+        t = 1 / abs(rayDir.y * waterState) * (rayOrigin.y * waterState - fastPlaneHeight);
+        float3 fastPos = rayOrigin + t * rayDir;
+        if (ray2.origin.y * waterState > fastPlaneHeight && ray2.direction.y * waterState < 0)
+        {
+            float t2 = 1 / abs(ray2.direction.y * waterState) * ((ray2.origin).y * waterState - fastPlaneHeight);
+            float3 fastPos2 = ray2.origin + t2 * ray2.direction;
+            deltaPixelWorldLength = length(fastPos - fastPos2);
+
+        }
+
+    }
+    float lastDist = 1000;
+    float safeOverScale = 1;
+    const float safeOverScaleMax = 100;
+    const float overDelta = 0.5;
+    float lastT = t;
+    for (int i = 0; i < maxSteps; ++i)
+    {
+
+        float3 p = rayOrigin + t * rayDir;
+        float dist;
+
+        if (deltaPixelWorldLength < 1)
+        {
+            dist = OceanSDF(p, l, waterState);
+        }
+        else
+        {
+            dist = OceanSDFSimple(p, l, waterState);
+
+        }
+        dist *= waterState;
+        lastDist = dist;
+        if (dist < minDist)
+        {
+            if (safeOverScale > 1)
+            {
+                safeOverScale = 0;
+                t = lastT;
+            }
+            else
+            {
+                hit = true;
+                break;
+            }
+        }
+        if (t > tMax)
+        {
+            break;
+        }
+        safeOverScale = clamp(safeOverScale + overDelta + safeOverScale / 10, 0, safeOverScaleMax);
+        float safeOverScaleApply = clamp(safeOverScale, 1, safeOverScaleMax);
+        lastT = t;
+        float step = max(dist / l * safeOverScaleApply, 0.01);
+        t += step;
+
+    }
+
+    float4 result;
+    if (hit)
+    {
+        float3 hitPos = rayOrigin + t * rayDir;
+
+        result = float4(hitPos, t - _NearClipPlane);
+
+    }
+    else
+    {
+        result = float4(114, 514, 1919, 810);
+    }
+
+    _WorldPosRT[id.xy] = result;
+}
+[numthreads(8, 8, 1)]
+void ShadingCompute(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint) _ScreenWidth || id.y >= (uint) _ScreenHeight)
+        return;
+    uint2 pixel = id.xy;
+    Ray ray = ScreenToRay(pixel, float2(_ScreenWidth, _ScreenHeight), _ProjectionMatrixInverse, _ViewMatrixInverse);
+    float4 worldPos = _WorldPosRT[id.xy];
+    float distance = normalize(worldPos.xyz - _CameraPosition);
+    float4 color;
+    bool underWater = false;
+    float l = 0;
+    float3 rayOrigin = ray.origin + ray.direction * _NearClipPlane;
+    float3 rayDir = ray.direction;
+    float underWaterDepth = OceanSDF(rayOrigin, l, -1) * -1;
+    if (underWaterDepth > 0)
+    {   
+        underWater = true;
+    }
+    float skyIntensity = 0.2;
+    float worldLinearDepth = 10000;
+    float originDepth = _DepthRT[id.xy].x;
+    float originLinearDepth = LinearEyeDepth(originDepth);
+    worldLinearDepth = min(worldLinearDepth, originLinearDepth);
+    
+    if (any(worldPos != float4(114, 514, 1919, 810)) || underWater)
+    {
+        float3 hitPos = worldPos.xyz;
+
+        // Estimate normal using SDF gradient (finite differences)
+        float eps = 0.01;
+        float3 grad;
+        grad.x = OceanSDFAC(hitPos + float3(eps, 0, 0), l) - OceanSDFAC(hitPos - float3(eps, 0, 0), l);
+        grad.y = OceanSDFAC(hitPos + float3(0, eps, 0), l) - OceanSDFAC(hitPos - float3(0, eps, 0), l);
+        grad.z = OceanSDFAC(hitPos + float3(0, 0, eps), l) - OceanSDFAC(hitPos - float3(0, 0, eps), l);
+        float4 sampleN = OceanNormal(hitPos);
+
+        float3 normal = normalize(grad);
+        if (_ExLongWave == 1)
+        {
+            float3 exWave = SampleNormal(hitPos, _CascadeCount);
+            normal.xyz = AddDirectionsAroundUp(normal.xyz, exWave);
+
+        }
+            
+        float3 viewDir = normalize(_CameraPosition - hitPos);
+        float3 lightDir = _LightDirection;
+        
+        
+        
+        // BRDF parameters
+        //float3 baseColor = float3(0.3, 0.6, 0.6); // Albedo
+        float3 baseColor = float3(1, 1, 1); // Albedo
+        float metallic = 0; // Non-metallic
+        float roughness = 0.12; // Medium roughness
+        float3 oceanColor = _OceanColor;
+        float3 absorptionColor = _AbsorptionColor;
+        float waterLineWidth = 0.1;
+        //float3 oceanColor = float3(1, 1, 1);
+        float oceanLinearDepth = WorldPosToLinearDepth(hitPos);
+        worldLinearDepth = min(worldLinearDepth, oceanLinearDepth);
+        bool renderingOcean = oceanLinearDepth < originLinearDepth || underWater;
+
+        const float shadowBias = 0.2;
+        float shadow = _ShadowRT[id.xy];
+        float shadowIntensity = lerp(shadowBias, 1, shadow);
+
+        if (renderingOcean)
+        { // Calculate BRDF
+            if (!underWater)
+            {
+                FresnelResult fr = FresnelDielectric(rayDir, normal, 1, 1.33333);
+                float reflectIntensity = fr.R;
+                float refrectIntensity = fr.T;
+                float3 reflectDir = reflect(rayDir, normal);
+                float3 reflectColor = SampleSkybox(reflectDir) * reflectIntensity * oceanColor;
+                float3 highlight = Specular(normal, viewDir, lightDir, baseColor, metallic, roughness) * _LightColor * _LightIntenstiy;
+                float3 subsurfaceScatteringLight = SubsurfaceScattering(hitPos, normal, refract(rayDir, normal, 0.75), lightDir, _LightColor * _LightIntenstiy, absorptionColor, refrectIntensity);
+
+
+                color = float4(highlight * shadow + reflectColor + subsurfaceScatteringLight, 1.0);
+                color += (1 - saturate(pow(max(sampleN.w - _FoamBias, 0), _FoamExponent) / _FoamScale)) * dot(normal.xyz, lightDir);
+                color *= shadowIntensity;
+                int2 newID = id.xy + normal.xz * max(_ScreenWidth, _ScreenHeight) / 50;
+                originDepth = _DepthRT[newID].x;
+                originLinearDepth = LinearEyeDepth(originDepth);
+                float waterDepth = originLinearDepth - oceanLinearDepth;
+                if (waterDepth < _OceanMaxRefrectDepth && waterDepth > -2)
+                {
+                    float4 lutColor = GetOceanDepthColor(waterDepth);
+                    color += _ActiveRT[newID] * lutColor * refrectIntensity;
+
+                }
+                if (reflectIntensity > 0.05)
+                {
+                    float4 reflectResult = SSRCalculate((float2) pixel / float2(_ScreenWidth, _ScreenHeight), reflectDir, hitPos);
+                    color += reflectResult * reflectIntensity;
+                }
+
+            }
+            else
+            {
+                float4 underWaterColor = float4(_LightColor * _LightIntenstiy * _UnderWaterLightIntensity * absorptionColor * saturate(HGPhase(-rayDir, lightDir, 0.4) + 0.2), 0);
+                color = underWaterColor;
+                float refrectIntensity = 1;
+                float reflectIntensity = 1;
+                float waterDepth = originLinearDepth;
+                if (any(worldPos != float4(114, 514, 1919, 810)) && (oceanLinearDepth < originLinearDepth))//View water surface
+                {
+                    FresnelResult fr = FresnelDielectric(rayDir, -normal, 1.3333, 1.0);
+                    refrectIntensity = fr.T;
+                    reflectIntensity = fr.R;
+                    waterDepth = oceanLinearDepth;
+
+                }
+                float4 lutColor = GetOceanDepthColor(waterDepth);
+                if (any(worldPos != float4(114, 514, 1919, 810)) && (oceanLinearDepth < originLinearDepth))//View water surface
+                {
+                    float3 reflectDir = reflect(rayDir, -normal);
+                    float4 reflectResult = SSRCalculate((float2) pixel / float2(_ScreenWidth, _ScreenHeight), reflectDir, hitPos);
+                    if (all(reflectResult == 0))
+                    {
+                        color += reflectIntensity * ComputeLuminance(lutColor.xyz) * underWaterColor;
+
+                    }
+                    else
+                    {
+                        color += reflectResult * lutColor * reflectIntensity;
+                    }
+                    
+
+                }
+                color += _ActiveRT[id.xy] * lutColor * refrectIntensity;
+                skyIntensity /= clamp(ComputeLuminance((lutColor).xyz), 0.4, 1) * 0.1 * lerp(1, 10, clamp(underWaterDepth, 0, _OceanMaxRefrectDepth) / _OceanMaxRefrectDepth);
+                if (underWaterDepth < waterLineWidth)
+                {
+                    float3 newNormal = lerp(normal, -_CameraDirection, underWaterDepth / waterLineWidth);
+                    FresnelResult fr = FresnelDielectric(rayDir, newNormal, 1, 1.33333);
+                    color *= fr.T;
+
+                    float3 reflectDir = reflect(rayDir, newNormal);
+                    float3 reflectColor = SampleSkybox(reflectDir) * fr.R * oceanColor;
+                    color.xyz += reflectColor;
+
+                }
+
+            }
+        }
+        else
+        {
+            color = _ActiveRT[id.xy];
+        }
+        
+
+
+    }
+    else
+    {
+        
+        color = _ActiveRT[id.xy];
+        if (_DepthRT[id.xy].x == 0)
+        {
+            skyIntensity = 1;
+
+        }
+            
+    }
+
+    _VolumeOriginRT[id.xy] = float4((saturate(color) * skyIntensity).xyz, underWater ? 0.99 : 0.96);
+    //-----------------Fog-------------------
+    if (!underWater && _FogEnable == 1)
+    {
+        color.xyz = ApplyFogExp(color.xyz, _FogColor, worldLinearDepth, _FogDensity);
+        float3 fogWorldPos = ray.origin + ray.direction * worldLinearDepth;
+        color.xyz = ApplyHeightFog(color.xyz, _FogColor, ray.origin, fogWorldPos, ray.direction, worldLinearDepth, _FogDensityFalloff, _FogHeightScale);
+
+    }
+    _TargetRT[id.xy] = color;
+}

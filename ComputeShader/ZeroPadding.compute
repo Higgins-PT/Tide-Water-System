@@ -1,0 +1,51 @@
+﻿
+#pragma kernel ZeroPad
+#pragma kernel InverseZeroPad
+
+Texture2D<float4> _InputTex;
+RWTexture2D<float4> _OutputTex;
+
+uint2 _SrcSize;
+uint2 _DstSize;
+
+[numthreads(8, 8, 1)]
+void ZeroPad(uint3 id : SV_DispatchThreadID)
+{
+    uint2 outSize;
+    _OutputTex.GetDimensions(outSize.x, outSize.y);
+
+    uint2 offset = uint2(0, 0);
+    int2 inCoord = int2(id.xy) - int2(offset);
+    
+    if (inCoord.x >= 0 && inCoord.x < _SrcSize.x &&
+        inCoord.y >= 0 && inCoord.y < _SrcSize.y)
+    {
+        _OutputTex[id.xy] = _InputTex[inCoord];
+    }
+    else
+    {
+        _OutputTex[id.xy] = 0;
+    }
+}
+
+[numthreads(8, 8, 1)]
+void InverseZeroPad(uint3 id : SV_DispatchThreadID)
+{
+    uint2 srcSize;
+    _InputTex.GetDimensions(srcSize.x, srcSize.y);
+    
+    // Calculate the source coordinates
+    int2 srcCoord = int2(id.xy);
+    
+    // Check if the source coordinate is within the valid range
+    if (srcCoord.x >= 0 && srcCoord.x < srcSize.x &&
+        srcCoord.y >= 0 && srcCoord.y < srcSize.y)
+    {
+        // Only write to output if destination coordinate is within target range
+        if (id.x < _DstSize.x && id.y < _DstSize.y)
+        {
+            _OutputTex[id.xy] = _InputTex[srcCoord];
+        }
+    }
+}
+

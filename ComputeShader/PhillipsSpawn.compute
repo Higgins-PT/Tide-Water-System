@@ -1,0 +1,186 @@
+// Each #kernel tells which function to compile; you can have many 
+#pragma kernel SpawnPhillipsBase
+#pragma kernel CalculateTimeOffest
+#pragma kernel HandleResult
+#pragma kernel InputValue
+#pragma kernel GenerateHizBuffer
+#include "PhillipsFunction.hlsl"
+Texture2D<float4> _NoiseTex;
+RWTexture2D<float2> _T0SpecTex;
+RWTexture2D<float4> _WaveData;
+
+RWTexture2D<float2> _PhillipsOut_X_Z;
+RWTexture2D<float2> _PhillipsOut_Y;
+RWTexture2D<float2> _PhillipsOut_Dzx;
+RWTexture2D<float2> _PhillipsOut_Dyz_Dyx;
+RWTexture2D<float2> _PhillipsOut_Dxx_Dzz;
+
+uint _TexSize;
+float _FrequencyScale;
+float _OceanDepth;
+float _Fetch;
+float _WindSpeed;
+float _Gammar;
+float _Scale;
+float _SwellStrength;
+float _WindDir;
+float _Time;
+float _WindSpreadScale;
+#define PI 3.14159265
+#define G 9.81
+[numthreads(8, 8, 1)]
+void SpawnPhillipsBase(uint3 id : SV_DispatchThreadID)
+{
+    float deltaK = 2 * PI / _FrequencyScale;
+    int kx = id.x - (int) (_TexSize / 2);
+    int kz = id.y - (int) (_TexSize / 2);
+    float2 k = float2(kx, kz) * deltaK;
+    float kLength = length(k);
+    float kAngle = atan2(k.y, k.x);
+    _WaveData[id.xy] = float4(k.x, 1, k.y, 1);
+    _T0SpecTex[id.xy] = float2(0, 0);
+    if (kLength != 0)
+    {
+        float omega = Frequency(kLength, G, _OceanDepth);
+        float omegaD = DispersionDerivative(kLength, G, _OceanDepth);
+        _WaveData[id.xy] = float4(k.x, 1 / kLength, k.y, omega);
+        float alpha = GetAlpha(_WindSpeed, G, _Fetch);
+        float omegaP = GetOmegaP(_WindSpeed, G, _Fetch);
+        float spectrum = TMPSpectrum(omega, G, alpha, _OceanDepth, omegaP, _Gammar, _Scale) * lerp(2 / 3.1415 * cos(kAngle) * cos(kAngle), Direction(omega, kAngle, omegaP, _SwellStrength, _WindSpeed, G, _WindDir), _WindSpreadScale);
+        float T0 = sqrt(2 * spectrum * abs(omegaD) * (1 / kLength) * deltaK * deltaK);
+        uint2 noiseID = id.xy;
+        noiseID.x = noiseID.x % 256;
+        noiseID.y = noiseID.y % 256;
+        
+        
+        float2 random = _NoiseTex[noiseID].xy;
+        _T0SpecTex[id.xy] = random * T0;
+
+    }
+
+}
+[numthreads(8, 8, 1)]
+void CalculateTimeOffest(uint3 id : SV_DispatchThreadID)
+{
+    float2 T0 = _T0SpecTex[id.xy];
+    float2 t0Symmetry = _T0SpecTex[uint2((_TexSize - id.x) % _TexSize, (_TexSize - id.y) % _TexSize)];
+    t0Symmetry.y = -t0Symmetry.y;
+    float4 waveDataIn = _WaveData[id.xy];
+    float timeWave = waveDataIn.w * _Time;
+    float2 TimeFactor = float2(cos(timeWave), sin(timeWave));
+    float2 h = ComplexMul(T0, TimeFactor) + ComplexMul(t0Symmetry, float2(TimeFactor.x, -TimeFactor.y));
+    float2 ih = float2(-h.y, h.x);
+    float2 spectrumX = ih * waveDataIn.x * waveDataIn.y;
+    float2 spectrumY = h;
+    float2 spectrumZ = ih * waveDataIn.z * waveDataIn.y;
+    float2 spectrumYX = ih * waveDataIn.x;
+    float2 spectrumYZ = ih * waveDataIn.z;
+    float2 spectrumXX = -h * waveDataIn.x * waveDataIn.x * waveDataIn.y;
+    float2 spectrumZZ = -h * waveDataIn.z * waveDataIn.z * waveDataIn.y;
+    float2 spectrumZX = -h * waveDataIn.x * waveDataIn.z * waveDataIn.y; // = spectrumZX
+    //spectrumXY = spectrumYY = spectrumZY = 0;
+    _PhillipsOut_X_Z[id.xy] = CompressComplexNumbers(spectrumX, spectrumZ);
+    _PhillipsOut_Y[id.xy] = spectrumY;
+    _PhillipsOut_Dzx[id.xy] = spectrumZX;
+    _PhillipsOut_Dyz_Dyx[id.xy] = CompressComplexNumbers(spectrumYZ, spectrumYX);
+    _PhillipsOut_Dxx_Dzz[id.xy] = CompressComplexNumbers(spectrumXX, spectrumZZ);
+
+}
+float _CompScale;
+float _deltaTime;
+RWTexture2D<float4> _PosOffestTex;
+RWTexture2D<float4> _NorOffestTex;
+float3 GetNormal(float4 normal)
+{
+    float2 value = float2(normal.x / (1.0 + normal.z), normal.y / (1.0 + normal.w));
+    float3 result = normalize(float3(-value.x, 1, -value.y));
+    return result;
+}
+
+float _FoamThreshold;
+float _FoamIntensity;
+float _FoamAttenuation;
+float LipschitzUpperBound(float dxx, float dxz, float dyx, float dyz, float dzx, float dzz)
+{
+    float s11 = dxx * dxx + dyx * dyx + dzx * dzx;
+    float s22 = dxz * dxz + dyz * dyz + dzz * dzz;
+    float s12 = dxx * dxz + dyx * dyz + dzx * dzz;
+
+    float disc = (s11 - s22) * (s11 - s22) + 4.0 * s12 * s12; 
+    float lam_max = 0.5 * (s11 + s22 + sqrt(max(0.0, disc)));
+    return 1.0 + sqrt(max(0.0, lam_max));
+}
+/*
+float LipschitzUpperBound(float dxx, float dxz, float dyx, float dyz, float dzx, float dzz)
+{
+    float sumSq = 3.0
+                + dxx*dxx + dxz*dxz + dyx*dyx + dyz*dyz + dzx*dzx + dzz*dzz
+                + 2.0*(dxx + dzz);
+    return sqrt(max(sumSq, 0.0));
+}
+*/
+
+[numthreads(8, 8, 1)]
+void HandleResult(uint3 id : SV_DispatchThreadID)
+{
+    int2 getid = id.xy;
+    float2 dyz_dyx = _PhillipsOut_Dyz_Dyx[getid];
+    float2 dxx_dzz = _PhillipsOut_Dxx_Dzz[getid];
+    float2 x_z = _PhillipsOut_X_Z[getid];
+    float y = _PhillipsOut_Y[getid].x;
+    float dzx = _PhillipsOut_Dzx[getid].x;
+    float4 normal = float4(dyz_dyx.yx, dxx_dzz);
+    float4 posOffest = float4(x_z, y, dzx);
+    float compScale = _CompScale;
+    float jacobian = (1 + compScale * normal.z) * (1 + compScale * normal.w) - compScale * compScale * posOffest.w * posOffest.w;
+
+    float lipschitz = LipschitzUpperBound(dxx_dzz.x, dzx, dyz_dyx.y, dyz_dyx.x, dzx, dxx_dzz.g);
+    
+    _PosOffestTex[getid] = float4(posOffest.x * compScale, posOffest.z, posOffest.y * compScale, lipschitz);
+    _NorOffestTex[getid] = float4(GetNormal(float4(normal.x, normal.y, normal.z * compScale, normal.w * compScale)), jacobian);
+
+}
+int _Level;
+RWStructuredBuffer<float4> _PosOffestTex_All;
+RWTexture3D<float4> _NorOffestTex_All;
+int2 GetOceanTextureIndex(int2 originIndex, int level)
+{
+    int2 getid = originIndex + int2(0, level * _TexSize);
+    return getid;
+}
+int GetLinearIndex(int2 originIndex, int level)
+{
+    return originIndex.x + originIndex.y * _TexSize + level * _TexSize * _TexSize;
+}
+[numthreads(8, 8, 1)]
+void InputValue(uint3 id : SV_DispatchThreadID)
+{
+    int3 getid = int3(id.xy, _Level);
+    _PosOffestTex_All[GetLinearIndex(id.xy, _Level)] = _PosOffestTex[id.xy];
+    _NorOffestTex_All[getid] = _NorOffestTex[id.xy];
+}
+
+float4 _BufferOffests[12];
+int GetLinearMipIndex(int2 originIndex, int level, int mipLevel)
+{
+    int scale = (int)exp2(mipLevel);
+    int texSize = _TexSize / scale;
+    return originIndex.x + originIndex.y * texSize + level * texSize * texSize + _BufferOffests[mipLevel].x;
+}
+[numthreads(8, 8, 1)]
+void GenerateHizBuffer(uint3 id : SV_DispatchThreadID)
+{
+    //_TexSize = posOffestTex xyz lenght
+    //_Level = currentLevel
+    float4 maxValue = float4(-10000, -10000, -10000, -10000);
+    for (int dx = 0; dx < 2; dx++)
+    {
+        for (int dy = 0; dy < 2; dy++)
+        {
+            int3 getIndex = int3(id.xy * 2 + int2(dx, dy), id.z);
+            float4 inputValue = _PosOffestTex_All[GetLinearMipIndex(getIndex.xy, getIndex.z, _Level)];
+            maxValue = max(maxValue, inputValue);
+        }
+    }
+    _PosOffestTex_All[GetLinearMipIndex(id.xy, id.z, _Level + 1)] = maxValue;
+}

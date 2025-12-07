@@ -1,0 +1,48 @@
+
+#pragma kernel VolumeLight
+#pragma kernel HandleResult
+RWTexture2D<float4> _TargetRT;
+Texture2D<float4> _ActiveRT;
+Texture2D<float4> _DepthRT;
+Texture2D<float4> _NoiseTex;
+SamplerState sampler_ActiveRT;
+
+int _NoiseTex_Size;
+float2 _ComputeSize;
+float4 _LightScreenPos;
+float _Density;
+float _Weight;
+float _Decay;
+float _Exposure;
+float _Jitter;
+int _MipLevel;
+int _MaxSample;
+[numthreads(8,8,1)]
+void VolumeLight(uint3 id : SV_DispatchThreadID)
+{
+    int2 index = id.xy;
+    half2 deltaTexPos = ((float2) index - (float2) _LightScreenPos.xy);
+    float deltaLength = clamp(length(deltaTexPos), 0, max(_ComputeSize.x, _ComputeSize.y));
+    deltaTexPos = normalize(deltaTexPos) * deltaLength;
+    float jitter = lerp(1, 0, saturate(_Jitter * _NoiseTex[index % _NoiseTex_Size]));
+    deltaTexPos *= (1 / (float) _MaxSample) * _Density * jitter * sign(_LightScreenPos.w);
+    half3 color = _ActiveRT.SampleLevel(sampler_ActiveRT, (float2) index / _ComputeSize, _MipLevel).xyz;
+    half illuminationDecay = 1.0f;
+    float2 rayIndex = index;
+    for (int i = 0; i < _MaxSample; i++)
+    {
+        rayIndex -= deltaTexPos;
+        half4 sample = _ActiveRT.SampleLevel(sampler_ActiveRT, (float2) rayIndex / _ComputeSize, _MipLevel);
+        sample.xyz *= illuminationDecay * _Weight;
+        color += sample.xyz;
+        illuminationDecay *= _Decay * sample.w;
+    }
+    float4 result = saturate(float4(color * _Exposure, 1));
+    _TargetRT[index] = result;
+}
+[numthreads(8, 8, 1)]
+void HandleResult(uint3 id : SV_DispatchThreadID)
+{
+    int2 index = id.xy;
+    _TargetRT[index] += _ActiveRT.SampleLevel(sampler_ActiveRT, (float2)index / _ComputeSize, 0);
+}

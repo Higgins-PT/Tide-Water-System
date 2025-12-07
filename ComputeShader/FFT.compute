@@ -1,0 +1,226 @@
+#pragma kernel FFT_H SIZE = 8 LENGTH = 3 LINEID = x FFTV = 0 LOCAL_SIZE_X = 8 LOCAL_SIZE_Y = 8
+#pragma kernel FFT_V  SIZE = 8 LENGTH = 3 LINEID = x FFTV = 0 LOCAL_SIZE_X = 8 LOCAL_SIZE_Y = 8
+#pragma kernel ButtlerflyCreate  SIZE = 8 LENGTH = 3 LINEID = x FFTV = 0 LOCAL_SIZE_X = 8 LOCAL_SIZE_Y = 8
+
+#pragma kernel ExecuteFFT SIZE = 8   LENGTH = 3 LINEID = x FFTV = 0 LOCAL_SIZE_X = 8   LOCAL_SIZE_Y = 1
+#pragma kernel ExecuteFFT SIZE = 8   LENGTH = 3 LINEID = y FFTV = 1 LOCAL_SIZE_X = 1   LOCAL_SIZE_Y = 8
+
+#pragma kernel ExecuteFFT SIZE = 16  LENGTH = 4 LINEID = x FFTV = 0 LOCAL_SIZE_X = 16  LOCAL_SIZE_Y = 1
+#pragma kernel ExecuteFFT SIZE = 16  LENGTH = 4 LINEID = y FFTV = 1 LOCAL_SIZE_X = 1   LOCAL_SIZE_Y = 16
+
+#pragma kernel ExecuteFFT SIZE = 32  LENGTH = 5 LINEID = x FFTV = 0 LOCAL_SIZE_X = 32  LOCAL_SIZE_Y = 1
+#pragma kernel ExecuteFFT SIZE = 32  LENGTH = 5 LINEID = y FFTV = 1 LOCAL_SIZE_X = 1   LOCAL_SIZE_Y = 32
+
+#pragma kernel ExecuteFFT SIZE = 64  LENGTH = 6 LINEID = x FFTV = 0 LOCAL_SIZE_X = 64  LOCAL_SIZE_Y = 1
+#pragma kernel ExecuteFFT SIZE = 64  LENGTH = 6 LINEID = y FFTV = 1 LOCAL_SIZE_X = 1   LOCAL_SIZE_Y = 64
+
+#pragma kernel ExecuteFFT SIZE = 128 LENGTH = 7 LINEID = x FFTV = 0 LOCAL_SIZE_X = 128 LOCAL_SIZE_Y = 1
+#pragma kernel ExecuteFFT SIZE = 128 LENGTH = 7 LINEID = y FFTV = 1 LOCAL_SIZE_X = 1   LOCAL_SIZE_Y = 128
+
+#pragma kernel ExecuteFFT SIZE = 256 LENGTH = 8 LINEID = x FFTV = 0 LOCAL_SIZE_X = 256 LOCAL_SIZE_Y = 1
+#pragma kernel ExecuteFFT SIZE = 256 LENGTH = 8 LINEID = y FFTV = 1 LOCAL_SIZE_X = 1   LOCAL_SIZE_Y = 256
+
+#pragma kernel ExecuteFFT SIZE = 512 LENGTH = 9 LINEID = x FFTV = 0 LOCAL_SIZE_X = 512 LOCAL_SIZE_Y = 1
+#pragma kernel ExecuteFFT SIZE = 512 LENGTH = 9 LINEID = y FFTV = 1 LOCAL_SIZE_X = 1   LOCAL_SIZE_Y = 512
+
+#pragma kernel ExecuteFFT SIZE = 1024 LENGTH = 10 LINEID = x FFTV = 0 LOCAL_SIZE_X = 1024 LOCAL_SIZE_Y = 1
+#pragma kernel ExecuteFFT SIZE = 1024 LENGTH = 10 LINEID = y FFTV = 1 LOCAL_SIZE_X = 1   LOCAL_SIZE_Y = 1024
+
+#pragma kernel FFTShift SIZE = 8 LENGTH = 3 LINEID = x FFTV = 0 LOCAL_SIZE_X = 8 LOCAL_SIZE_Y = 8
+RWTexture2D<float2> _FFTCenterValue_1;
+RWTexture2D<float2> _FFTCenterValue_2;
+RWTexture2D<float4> _ButterflyGraph;
+int _Step;
+int _FFTType;
+uint _TexSize;
+#define PI 3.14159265359
+groupshared float2 lineFFTValue1[SIZE];
+groupshared float2 lineFFTValue2[SIZE];
+inline float2 ComplexMul(float2 a, float2 b)
+{
+    return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+inline float2 ComplexExp(float2 k)
+{
+    return float2(cos(k.y), sin(k.y)) * exp(k.x);
+}
+inline float PowMinusOne(uint2 n)
+{
+    return (1.0 - 2.0 * ((n.x + n.y) % 2));
+}
+
+[numthreads(8, 8, 1)]
+void FFT_H(uint3 id : SV_DispatchThreadID)
+{
+    float4 graphData = _ButterflyGraph[uint2(_Step, id.x)];
+    uint2 lastStepIndex = (uint2) graphData.ba;
+    float2 caculateValue = float2(graphData.x, -graphData.y);
+
+    float2 lastStepValue1, lastStepValue2;
+
+    if (_FFTType == 1)
+    {
+        lastStepValue1 = _FFTCenterValue_2[uint2(lastStepIndex.x, id.y)];
+        lastStepValue2 = _FFTCenterValue_2[uint2(lastStepIndex.y, id.y)];
+        
+        _FFTCenterValue_1[id.xy] = lastStepValue1.xy + ComplexMul(caculateValue, lastStepValue2.xy);
+        
+    }
+    else
+    {
+        lastStepValue1 = _FFTCenterValue_1[uint2(lastStepIndex.x, id.y)];
+        lastStepValue2 = _FFTCenterValue_1[uint2(lastStepIndex.y, id.y)];
+        
+        _FFTCenterValue_2[id.xy] = lastStepValue1.xy + ComplexMul(caculateValue, lastStepValue2.xy);
+    }
+}
+
+[numthreads(8, 8, 1)]
+void FFT_V(uint3 id : SV_DispatchThreadID)
+{
+    float4 graphData = _ButterflyGraph[uint2(_Step, id.y)];
+    uint2 lastStepIndex = (uint2) graphData.ba;
+    float2 caculateValue = float2(graphData.x, -graphData.y);
+
+    float2 lastStepValue1, lastStepValue2;
+
+    if (_FFTType == 1)
+    {
+        lastStepValue1 = _FFTCenterValue_2[uint2(id.x, lastStepIndex.x)];
+        lastStepValue2 = _FFTCenterValue_2[uint2(id.x, lastStepIndex.y)];
+
+        _FFTCenterValue_1[id.xy] = lastStepValue1.xy + ComplexMul(caculateValue, lastStepValue2.xy);
+    }
+    else
+    {
+        lastStepValue1 = _FFTCenterValue_1[uint2(id.x, lastStepIndex.x)];
+        lastStepValue2 = _FFTCenterValue_1[uint2(id.x, lastStepIndex.y)];
+
+        _FFTCenterValue_2[id.xy] = lastStepValue1.xy + ComplexMul(caculateValue, lastStepValue2.xy);
+    }
+}
+
+[numthreads(1, 8, 1)]
+void ButtlerflyCreate(uint3 id : SV_DispatchThreadID)
+{
+    uint d = _TexSize >> (id.x + 1);
+    uint k = (id.y / d) * d;
+    uint a = (2 * k + id.y % d) % _TexSize;
+    uint b = a + d;
+    float2 powerValue = 2 * PI * float2(0, 1) / _TexSize;
+    float2 eValue_In = ComplexExp(-powerValue * k); //e^i2  kn / N
+
+    _ButterflyGraph[id.xy] = float4(eValue_In, a, b);
+    _ButterflyGraph[uint2(id.x, id.y + _TexSize / 2)] = float4(-eValue_In, a, b);
+    
+
+}
+
+void Permute(uint3 id, uint lineID)
+{
+    float powMinusOne = PowMinusOne(id.xy);
+    lineFFTValue1[lineID] *= powMinusOne;
+}
+
+
+void PerformFFT_H(uint lineID, int step, int nowStep)
+{
+    float4 graphData = _ButterflyGraph[uint2(nowStep, lineID)];
+    uint2 lastStepIndex = (uint2) graphData.ba;
+    float2 caculateValue = float2(graphData.x, graphData.y);
+
+    float2 lastStepValue1, lastStepValue2;
+    const bool pingpong = (step % 2) == 1;
+    if (pingpong)
+    {
+        lastStepValue1 = lineFFTValue2[lastStepIndex.x];
+        lastStepValue2 = lineFFTValue2[lastStepIndex.y];
+        
+        lineFFTValue1[lineID] = lastStepValue1.xy + ComplexMul(caculateValue, lastStepValue2.xy);
+    }
+    else
+    {
+        lastStepValue1 = lineFFTValue1[lastStepIndex.x];
+        lastStepValue2 = lineFFTValue1[lastStepIndex.y];
+        
+        lineFFTValue2[lineID] = lastStepValue1.xy + ComplexMul(caculateValue, lastStepValue2.xy);
+    }
+}
+
+
+void PerformFFT_V(uint lineID, int step, int nowStep)
+{
+    float4 graphData = _ButterflyGraph[uint2(nowStep, lineID)];
+    uint2 lastStepIndex = (uint2) graphData.ba;
+    float2 caculateValue = float2(graphData.x, graphData.y);
+
+    float2 lastStepValue1, lastStepValue2;
+    const bool pingpong = (step % 2) == 1;
+    if (pingpong)
+    {
+        lastStepValue1 = lineFFTValue2[lastStepIndex.x];
+        lastStepValue2 = lineFFTValue2[lastStepIndex.y];
+
+        lineFFTValue1[lineID] = lastStepValue1.xy + ComplexMul(caculateValue, lastStepValue2.xy);
+    }
+    else
+    {
+        lastStepValue1 = lineFFTValue1[lastStepIndex.x];
+        lastStepValue2 = lineFFTValue1[lastStepIndex.y];
+
+        lineFFTValue2[lineID] = lastStepValue1.xy + ComplexMul(caculateValue, lastStepValue2.xy);
+    }
+}
+
+[numthreads(LOCAL_SIZE_X, LOCAL_SIZE_Y, 1)]
+void ExecuteFFT(uint3 id : SV_DispatchThreadID)
+{
+    int totalStep = 0;
+    const uint lineID = id.LINEID;
+    lineFFTValue1[lineID] = _FFTCenterValue_1[id.xy];
+
+    GroupMemoryBarrierWithGroupSync();
+#if !FFTV
+    [unroll(LENGTH)]
+    for (uint i = 0; i < LENGTH; i++)
+    {
+
+        PerformFFT_H(lineID, totalStep, i);
+        GroupMemoryBarrierWithGroupSync(); 
+        totalStep++;
+
+    }
+#else
+    [unroll(LENGTH)]
+    for (uint j = 0; j < LENGTH; j++)
+    {
+
+        PerformFFT_V(lineID, totalStep, j);
+        GroupMemoryBarrierWithGroupSync(); 
+        totalStep++;
+    }
+#endif
+    const bool pingpong = (totalStep % 2) == 1;
+    #if !FFTV
+    _FFTCenterValue_1[id.xy] = pingpong ? lineFFTValue2[lineID] : lineFFTValue1[lineID];
+    #else
+    _FFTCenterValue_2[id.xy] = pingpong ? lineFFTValue2[lineID] : lineFFTValue1[lineID];
+    #endif
+}
+[numthreads(8, 8, 1)]
+void FFTShift(uint3 id : SV_DispatchThreadID)
+{
+    uint x = id.x;
+    uint y = id.y;
+    uint width, height;
+    _FFTCenterValue_2.GetDimensions(width, height);
+
+    uint halfW = width >> 1;   // width/2
+    uint halfH = height >> 1;  // height/2
+    uint u = (x + halfW) % width;
+    uint v = (y + halfH) % height;
+
+    float2 val = _FFTCenterValue_2.Load(int3(u, v, 0));
+    _FFTCenterValue_1[id.xy] = val;
+}
